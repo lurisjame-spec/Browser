@@ -1,0 +1,6 @@
+{
+  "name": "Vela Browser",
+  "description": "Fast Android browser with instant multi-language and English-Burmese translation, custom userscript extensions, ad-block rule files, proxy and security controls, incognito mode, and cloud bookmark sync.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

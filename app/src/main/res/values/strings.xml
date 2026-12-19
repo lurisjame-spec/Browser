@@ -1,0 +1,10 @@
+<resources>
+    <string name="app_name">Vela Browser</string>
+    <string name="search_hint">Search or enter URL</string>
+    <string name="incognito_badge">Incognito</string>
+    <string name="incognito_desc">No history, cookies cleared on close</string>
+    <string name="ai_requires_firebase_notice">AI translation requires Firebase. Showing sample preview and offline dictionary.</string>
+    <string name="sync_requires_firebase_notice">Local storage active. Cloud bookmark sync requires Firebase sign-in.</string>
+    <string name="extensions_engine_notice">Runs safe WebExtension-style JS/CSS userscripts inside Android WebView. Desktop Chrome .crx binaries are not executed on Android.</string>
+    <string name="vpn_honest_notice">Configure a real remote WireGuard/OpenVPN server to tunnel device traffic. Vela does not simulate or fake a VPN connection.</string>
+</resources>

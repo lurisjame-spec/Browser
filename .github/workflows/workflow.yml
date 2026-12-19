@@ -1,0 +1,175 @@
+name: Android Release APK
+
+on:
+  push:
+    branches: [ main, master ]
+  pull_request:
+    branches: [ main, master ]
+  workflow_dispatch:
+    inputs:
+      build_aab:
+        description: "Also build Google Play App Bundle (.aab)"
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: android-release-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-release:
+    name: Build Vela Browser Release APK
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 21 (Temurin)
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+        with:
+          packages: "platform-tools"
+
+      - name: Accept Android SDK licenses & install API 37 platform if available
+        shell: bash
+        run: |
+          set -e
+          yes | sdkmanager --licenses > /dev/null 2>&1 || true
+          sdkmanager "platforms;android-36" "platforms;android-37" "build-tools;36.0.0" > /dev/null 2>&1 || true
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          cache-read-only: ${{ github.event_name == 'pull_request' }}
+
+      - name: Ensure Gradle wrapper is executable and complete
+        shell: bash
+        run: |
+          set -e
+          if [ -f "./gradlew" ]; then
+            chmod +x ./gradlew
+          fi
+          if [ ! -f "gradle/wrapper/gradle-wrapper.jar" ]; then
+            echo "gradle-wrapper.jar missing; bootstrapping wrapper for Gradle 9.3.1..."
+            GRADLE_CMD="$(command -v gradle || true)"
+            if [ -n "$GRADLE_CMD" ]; then
+              "$GRADLE_CMD" wrapper --gradle-version 9.3.1
+            fi
+          fi
+
+      - name: Ensure .env file exists for Secrets Gradle Plugin
+        shell: bash
+        run: |
+          if [ ! -f ".env" ] && [ -f ".env.example" ]; then
+            cp .env.example .env
+          fi
+
+      - name: Prepare release signing keystore
+        id: signing
+        shell: bash
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          STORE_PASSWORD: ${{ secrets.STORE_PASSWORD }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          set -e
+          KEYSTORE_FILE="${GITHUB_WORKSPACE}/my-upload-key.jks"
+          if [ -n "$KEYSTORE_BASE64" ] && [ -n "$STORE_PASSWORD" ] && [ -n "$KEY_PASSWORD" ]; then
+            echo "$KEYSTORE_BASE64" | base64 --decode > "$KEYSTORE_FILE"
+            echo "KEYSTORE_PATH=$KEYSTORE_FILE" >> "$GITHUB_ENV"
+            echo "STORE_PASSWORD=$STORE_PASSWORD" >> "$GITHUB_ENV"
+            echo "KEY_PASSWORD=$KEY_PASSWORD" >> "$GITHUB_ENV"
+            echo "mode=secret" >> "$GITHUB_OUTPUT"
+            echo "Using repository release signing secrets."
+          else
+            TEMP_PASS="VelaTempCiKey2026!"
+            keytool -genkeypair \
+              -v \
+              -keystore "$KEYSTORE_FILE" \
+              -storetype JKS \
+              -keyalg RSA \
+              -keysize 2048 \
+              -validity 10000 \
+              -alias upload \
+              -storepass "$TEMP_PASS" \
+              -keypass "$TEMP_PASS" \
+              -dname "CN=Vela Browser CI, OU=Mobile, O=Vela, L=Yangon, ST=Yangon, C=MM" > /dev/null 2>&1
+            echo "KEYSTORE_PATH=$KEYSTORE_FILE" >> "$GITHUB_ENV"
+            echo "STORE_PASSWORD=$TEMP_PASS" >> "$GITHUB_ENV"
+            echo "KEY_PASSWORD=$TEMP_PASS" >> "$GITHUB_ENV"
+            echo "mode=temporary" >> "$GITHUB_OUTPUT"
+            echo "::warning::Release signing secrets (KEYSTORE_BASE64, STORE_PASSWORD, KEY_PASSWORD) are not set. Generated a temporary CI keystore with alias 'upload' so the release APK builds cleanly."
+          fi
+
+      - name: Build Release APK
+        shell: bash
+        env:
+          JAVA_TOOL_OPTIONS: "-Xmx4g -Dfile.encoding=UTF-8"
+        run: |
+          set -e
+          ./gradlew :app:assembleRelease --stacktrace --no-daemon
+
+      - name: Build Release AAB (optional)
+        if: ${{ inputs.build_aab == true }}
+        shell: bash
+        env:
+          JAVA_TOOL_OPTIONS: "-Xmx4g -Dfile.encoding=UTF-8"
+        run: |
+          set -e
+          ./gradlew :app:bundleRelease --stacktrace --no-daemon
+
+      - name: Verify APK output & write build summary
+        shell: bash
+        run: |
+          set -e
+          APK_PATH="$(find app/build/outputs/apk/release -name '*.apk' | head -n 1)"
+          if [ -z "$APK_PATH" ] || [ ! -f "$APK_PATH" ]; then
+            echo "::error::Release APK was not generated!"
+            exit 1
+          fi
+          APK_SIZE="$(du -h "$APK_PATH" | cut -f1)"
+          APK_SHA256="$(sha256sum "$APK_PATH" | awk '{print $1}')"
+          {
+            echo "## Vela Browser — Release Build Complete"
+            echo "- **APK File:** \`$APK_PATH\`"
+            echo "- **Size:** $APK_SIZE"
+            echo "- **SHA-256:** \`$APK_SHA256\`"
+            if [ "${{ steps.signing.outputs.mode }}" = "temporary" ]; then
+              echo ""
+              echo "> **Note:** Built using a temporary CI keystore (\`alias: upload\`). Add GitHub Secrets \`KEYSTORE_BASE64\`, \`STORE_PASSWORD\`, and \`KEY_PASSWORD\` for permanent production signing."
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload Release APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: vela-browser-release-apk
+          path: app/build/outputs/apk/release/*.apk
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Upload Release AAB artifact (optional)
+        if: ${{ inputs.build_aab == true }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: vela-browser-release-aab
+          path: app/build/outputs/bundle/release/*.aab
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Clean up temporary keystore
+        if: always()
+        shell: bash
+        run: |
+          rm -f "${GITHUB_WORKSPACE}/my-upload-key.jks"
