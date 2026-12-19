@@ -1,175 +1,93 @@
-name: Android Release APK
+name: Build & Release Android APK
 
 on:
   push:
-    branches: [ main, master ]
-  pull_request:
-    branches: [ main, master ]
+    branches: [ '**' ]
+    tags: [ 'v*' ]
   workflow_dispatch:
-    inputs:
-      build_aab:
-        description: "Also build Google Play App Bundle (.aab)"
-        required: false
-        type: boolean
-        default: false
 
 permissions:
-  contents: read
-
-concurrency:
-  group: android-release-${{ github.ref }}
-  cancel-in-progress: true
+  contents: write
 
 jobs:
-  build-release:
-    name: Build Vela Browser Release APK
+  build-apk:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Set up JDK 21 (Temurin)
+      - name: Set up JDK 21
         uses: actions/setup-java@v4
         with:
           distribution: temurin
-          java-version: "21"
+          java-version: '21'
 
       - name: Set up Android SDK
         uses: android-actions/setup-android@v3
         with:
-          packages: "platform-tools"
+          packages: platform-tools
 
-      - name: Accept Android SDK licenses & install API 37 platform if available
-        shell: bash
+      - name: Accept SDK licenses & install Android 36 SDK
         run: |
-          set -e
-          yes | sdkmanager --licenses > /dev/null 2>&1 || true
-          sdkmanager "platforms;android-36" "platforms;android-37" "build-tools;36.0.0" > /dev/null 2>&1 || true
+          SDKMANAGER="${ANDROID_HOME:-$ANDROID_SDK_ROOT}/cmdline-tools/latest/bin/sdkmanager"
+          if [ ! -x "$SDKMANAGER" ]; then
+            SDKMANAGER="$(command -v sdkmanager)"
+          fi
+          yes | "$SDKMANAGER" --licenses >/dev/null 2>&1 || true
+          "$SDKMANAGER" "platforms;android-36" "build-tools;36.0.0"
+          "$SDKMANAGER" "platforms;android-36.1" || true
 
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
         with:
-          cache-read-only: ${{ github.event_name == 'pull_request' }}
+          gradle-version: '9.3.1'
 
-      - name: Ensure Gradle wrapper is executable and complete
-        shell: bash
+      - name: Prepare debug keystore
         run: |
-          set -e
-          if [ -f "./gradlew" ]; then
-            chmod +x ./gradlew
-          fi
-          if [ ! -f "gradle/wrapper/gradle-wrapper.jar" ]; then
-            echo "gradle-wrapper.jar missing; bootstrapping wrapper for Gradle 9.3.1..."
-            GRADLE_CMD="$(command -v gradle || true)"
-            if [ -n "$GRADLE_CMD" ]; then
-              "$GRADLE_CMD" wrapper --gradle-version 9.3.1
-            fi
+          if [ -f debug.keystore.base64 ]; then
+            base64 -d debug.keystore.base64 > debug.keystore
+          elif [ ! -f debug.keystore ]; then
+            keytool -genkeypair -v -keystore debug.keystore -storepass android \
+              -alias androiddebugkey -keypass android -keyalg RSA -keysize 2048 \
+              -validity 10000 -dname "CN=Android Debug,O=Android,C=US"
           fi
 
-      - name: Ensure .env file exists for Secrets Gradle Plugin
-        shell: bash
-        run: |
-          if [ ! -f ".env" ] && [ -f ".env.example" ]; then
-            cp .env.example .env
-          fi
-
-      - name: Prepare release signing keystore
-        id: signing
-        shell: bash
+      - name: Build APK & AAB
         env:
           KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
           STORE_PASSWORD: ${{ secrets.STORE_PASSWORD }}
           KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
         run: |
-          set -e
-          KEYSTORE_FILE="${GITHUB_WORKSPACE}/my-upload-key.jks"
           if [ -n "$KEYSTORE_BASE64" ] && [ -n "$STORE_PASSWORD" ] && [ -n "$KEY_PASSWORD" ]; then
-            echo "$KEYSTORE_BASE64" | base64 --decode > "$KEYSTORE_FILE"
-            echo "KEYSTORE_PATH=$KEYSTORE_FILE" >> "$GITHUB_ENV"
-            echo "STORE_PASSWORD=$STORE_PASSWORD" >> "$GITHUB_ENV"
-            echo "KEY_PASSWORD=$KEY_PASSWORD" >> "$GITHUB_ENV"
-            echo "mode=secret" >> "$GITHUB_OUTPUT"
-            echo "Using repository release signing secrets."
+            echo "$KEYSTORE_BASE64" | base64 -d > my-upload-key.jks
+            export KEYSTORE_PATH="$PWD/my-upload-key.jks"
+            gradle assembleRelease bundleRelease --no-daemon --stacktrace
+            cp app/build/outputs/apk/release/app-release.apk burma-news-release.apk
+            cp app/build/outputs/bundle/release/app-release.aab burma-news-release.aab
           else
-            TEMP_PASS="VelaTempCiKey2026!"
-            keytool -genkeypair \
-              -v \
-              -keystore "$KEYSTORE_FILE" \
-              -storetype JKS \
-              -keyalg RSA \
-              -keysize 2048 \
-              -validity 10000 \
-              -alias upload \
-              -storepass "$TEMP_PASS" \
-              -keypass "$TEMP_PASS" \
-              -dname "CN=Vela Browser CI, OU=Mobile, O=Vela, L=Yangon, ST=Yangon, C=MM" > /dev/null 2>&1
-            echo "KEYSTORE_PATH=$KEYSTORE_FILE" >> "$GITHUB_ENV"
-            echo "STORE_PASSWORD=$TEMP_PASS" >> "$GITHUB_ENV"
-            echo "KEY_PASSWORD=$TEMP_PASS" >> "$GITHUB_ENV"
-            echo "mode=temporary" >> "$GITHUB_OUTPUT"
-            echo "::warning::Release signing secrets (KEYSTORE_BASE64, STORE_PASSWORD, KEY_PASSWORD) are not set. Generated a temporary CI keystore with alias 'upload' so the release APK builds cleanly."
+            gradle assembleDebug bundleDebug --no-daemon --stacktrace
+            cp app/build/outputs/apk/debug/app-debug.apk burma-news-debug.apk
+            cp app/build/outputs/bundle/debug/app-debug.aab burma-news-debug.aab
           fi
 
-      - name: Build Release APK
-        shell: bash
-        env:
-          JAVA_TOOL_OPTIONS: "-Xmx4g -Dfile.encoding=UTF-8"
-        run: |
-          set -e
-          ./gradlew :app:assembleRelease --stacktrace --no-daemon
-
-      - name: Build Release AAB (optional)
-        if: ${{ inputs.build_aab == true }}
-        shell: bash
-        env:
-          JAVA_TOOL_OPTIONS: "-Xmx4g -Dfile.encoding=UTF-8"
-        run: |
-          set -e
-          ./gradlew :app:bundleRelease --stacktrace --no-daemon
-
-      - name: Verify APK output & write build summary
-        shell: bash
-        run: |
-          set -e
-          APK_PATH="$(find app/build/outputs/apk/release -name '*.apk' | head -n 1)"
-          if [ -z "$APK_PATH" ] || [ ! -f "$APK_PATH" ]; then
-            echo "::error::Release APK was not generated!"
-            exit 1
-          fi
-          APK_SIZE="$(du -h "$APK_PATH" | cut -f1)"
-          APK_SHA256="$(sha256sum "$APK_PATH" | awk '{print $1}')"
-          {
-            echo "## Vela Browser — Release Build Complete"
-            echo "- **APK File:** \`$APK_PATH\`"
-            echo "- **Size:** $APK_SIZE"
-            echo "- **SHA-256:** \`$APK_SHA256\`"
-            if [ "${{ steps.signing.outputs.mode }}" = "temporary" ]; then
-              echo ""
-              echo "> **Note:** Built using a temporary CI keystore (\`alias: upload\`). Add GitHub Secrets \`KEYSTORE_BASE64\`, \`STORE_PASSWORD\`, and \`KEY_PASSWORD\` for permanent production signing."
-            fi
-          } >> "$GITHUB_STEP_SUMMARY"
-
-      - name: Upload Release APK artifact
+      - name: Upload APK & AAB artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: vela-browser-release-apk
-          path: app/build/outputs/apk/release/*.apk
-          if-no-files-found: error
-          retention-days: 30
+          name: burma-news-packages
+          path: |
+            browser-*.apk
+            browser-*.aab
 
-      - name: Upload Release AAB artifact (optional)
-        if: ${{ inputs.build_aab == true }}
-        uses: actions/upload-artifact@v4
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         with:
-          name: vela-browser-release-aab
-          path: app/build/outputs/bundle/release/*.aab
-          if-no-files-found: error
-          retention-days: 30
-
-      - name: Clean up temporary keystore
-        if: always()
-        shell: bash
-        run: |
-          rm -f "${GITHUB_WORKSPACE}/my-upload-key.jks"
+          tag_name: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || format('v1.0.{0}', github.run_number) }}
+          target_commitish: ${{ github.sha }}
+          name: Burma News ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || format('v1.0.{0}', github.run_number) }}
+          files: |
+            burma-news-*.apk
+            burma-news-*.aab
+          generate_release_notes: true
